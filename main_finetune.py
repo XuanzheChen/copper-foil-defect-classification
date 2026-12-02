@@ -644,7 +644,11 @@ def main(args):
 
     print("Start training for %d epochs" % args.epochs)
     start_time = time.time()
+    report_progress = os.environ.get('COPPER_REPORT_EPOCHS') == '1' and utils.is_main_process()
     for epoch in range(args.start_epoch, args.epochs):
+        if report_progress:
+            epoch_started = time.monotonic()
+            print('COPPER_EPOCH ' + json.dumps({'epoch': epoch + 1}), flush=True)
         if args.distributed or isinstance(data_loader_train.sampler, WeightedDistributedSampler):
             data_loader_train.sampler.set_epoch(epoch)
         if log_writer is not None:
@@ -789,6 +793,9 @@ def main(args):
                 log_writer.flush()
             with open(os.path.join(args.output_dir, "log.txt"), mode="a", encoding="utf-8") as f:
                 f.write(json.dumps(log_stats) + "\n")
+
+        if report_progress:
+            print('COPPER_EPOCH ' + json.dumps({'epoch': epoch + 1, 'seconds': time.monotonic() - epoch_started}), flush=True)
 
     total_time = time.time() - start_time
     total_time_str = str(datetime.timedelta(seconds=int(total_time)))

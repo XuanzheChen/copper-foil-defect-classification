@@ -35,6 +35,10 @@ IMAGENET_MEAN = (0.485, 0.456, 0.406)
 IMAGENET_STD = (0.229, 0.224, 0.225)
 
 
+class ImageSizeMismatch(ValueError):
+    """The image dimensions differ from the classifier's required input size."""
+
+
 def load_grayscale_image(path):
     """Load an admitted image and explicitly decode it as true grayscale.
 
@@ -45,7 +49,7 @@ def load_grayscale_image(path):
     with open(path, "rb") as file_obj:
         with Image.open(file_obj) as img:
             if img.size != FORMAL_IMAGE_SIZE:
-                raise ValueError(
+                raise ImageSizeMismatch(
                     f"Formal samples must be {FORMAL_IMAGE_SIZE}, got "
                     f"{img.size} for {path!r}."
                 )

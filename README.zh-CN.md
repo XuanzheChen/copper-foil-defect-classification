@@ -78,7 +78,7 @@ https://github.com/XuanzheChen/copper-foil-defect-classification.git
 
 - `--update` / `-Update` 仅在工作区无未提交/未跟踪文件时执行 `git fetch` 与 `git merge --ff-only`，不会强制覆盖修改。
 - `--recreate-env` / `-RecreateEnv` 只会重建由 Copper 安装器标记管理的 `.venv`，不会删除数据集、权重或其他虚拟环境。
-- `--dry-run` / `-DryRun` 不克隆项目、不安装项目依赖，但启动脚本在缺少 uv/Python 时**仍可能先下载 uv 和 Python 3.10**。要完全避免下载，请自行准备好相应环境，再直接运行 `python scripts/install/bootstrap.py --dry-run`。
+- `--dry-run` / `-DryRun` 不克隆项目、不安装项目依赖，但启动脚本在缺少 uv/Python 时**仍可能先下载 uv 和 Python 3.10**。要完全避免下载，请自行准备好相应环境，再直接运行 .\.venv\Scripts\python.exe scripts/install/bootstrap.py --dry-run`。
 - 如需采用 GitHub HTTPS 认证安装到另一空目录，可加 `--repo-url https://github.com/XuanzheChen/copper-foil-defect-classification.git`（Windows 对应 `-RepoUrl`）。
 - 安装器不会下载数据集、ImageNet 预训练权重或已训练的铜箔分类模型，也不会自动开始训练。
 - 安装失败后可以查看错误并在相同配置下重试；只有真实安装及验证通过才会报告成功。
@@ -244,13 +244,22 @@ configs/class_labels_csd.txt
 ### 从头训练
 
 ```bash
-python scripts/copper.py train --data ./data/copper --labels ./configs/class_labels_csd.txt --model convnextv2_tiny --epochs 200 --batch-size 32 --update-freq 4 --output ./outputs/train
+.\.venv\Scripts\python.exe scripts/copper.py train --data ./data/copper --labels ./configs/class_labels_csd.txt --model convnextv2_tiny --epochs 400 --batch-size 32 --update-freq 4 --output ./outputs/train
 ```
 
 ### 使用兼容的 ImageNet 预训练权重微调
 
 ```bash
-python scripts/copper.py train --data ./data/copper --labels ./configs/class_labels_csd.txt --model convnextv2_tiny --pretrained ./weights/convnextv2_tiny_1k_224_ema.pt --epochs 200 --batch-size 32 --update-freq 4 --output ./outputs/train
+.\.venv\Scripts\python.exe scripts\copper.py train `
+  --data .\data\1104-301-formal-split-7classes `
+  --labels .\configs\class_labels_csd.txt `
+  --model convnextv2_tiny `
+  --pretrained .\weights\convnextv2_tiny_1k_224_ema.pt `
+  --epochs 400 `
+  --batch-size 32 `
+  --update-freq 4 `
+  --device cuda `
+  --output .\outputs\train
 ```
 
 `--pretrained` 可省略；省略时不会自动下载预训练权重。ImageNet 预训练参数不等于训练完成的 Copper 缺陷分类检查点，使用时需要核对模型架构与许可条件。
@@ -258,7 +267,7 @@ python scripts/copper.py train --data ./data/copper --labels ./configs/class_lab
 ### 恢复中断训练
 
 ```bash
-python scripts/copper.py train --data ./data/copper --labels ./configs/class_labels_csd.txt --model convnextv2_tiny --resume ./outputs/train/checkpoint-199.pth --output ./outputs/train
+.\.venv\Scripts\python.exe scripts/copper.py train --data ./data/copper --labels ./configs/class_labels_csd.txt --model convnextv2_tiny --resume ./outputs/train/checkpoint-199.pth --output ./outputs/train
 ```
 
 其中 `checkpoint-199.pth` **只是文件名模板**；应查看输出目录中实际保存的检查点并使用可信、兼容的文件。
@@ -268,7 +277,7 @@ python scripts/copper.py train --data ./data/copper --labels ./configs/class_lab
 | 参数 | 默认值 | 含义 |
 | --- | --- | --- |
 | `--model` | `convnextv2_tiny` | 模型结构 |
-| `--epochs` | `200` | 总训练轮数 |
+| `--epochs` | `400` | 总训练轮数 |
 | `--batch-size` | `32` | 每步/每卡批大小 |
 | `--update-freq` | `4` | 梯度累积倍数 |
 | `--blr` | `3.2e-3` | 基础学习率，原训练器会结合有效 batch 进行缩放 |
@@ -288,13 +297,13 @@ python scripts/copper.py train --data ./data/copper --labels ./configs/class_lab
 ### 测试集评估
 
 ```bash
-python scripts/copper.py eval --data ./data/copper --split test --checkpoint ./outputs/train/checkpoint-best.pth --labels ./configs/class_labels_csd.txt --output ./outputs/test
+.\.venv\Scripts\python.exe scripts/copper.py eval --data ./data/copper --split test --checkpoint ./outputs/train/checkpoint-best.pth --labels ./configs/class_labels_csd.txt --output ./outputs/test
 ```
 
 ### 验证集评估
 
 ```bash
-python scripts/copper.py eval --data ./data/copper --split val --checkpoint ./outputs/train/checkpoint-best.pth --labels ./configs/class_labels_csd.txt --output ./outputs/val
+.\.venv\Scripts\python.exe scripts/copper.py eval --data ./data/copper --split val --checkpoint ./outputs/train/checkpoint-best.pth --labels ./configs/class_labels_csd.txt --output ./outputs/val
 ```
 
 评估器从检查点中读取模型名称、输入尺寸及类别数，对不兼容配置拒绝执行，调用原 `main_finetune.py --eval true`。预期输出包括：
@@ -308,16 +317,43 @@ python scripts/copper.py eval --data ./data/copper --split val --checkpoint ./ou
 
 ## 6. 单张图像与批量推理
 
+### 无标签测试集 HTTP 接口
+
+启动服务 `python -m uvicorn api.main:app`。本机地址为 `http://127.0.0.1:8000/api/testing-jobs`。前端使用 `POST` 发送 `application/json`，请求体只包含两个必填字符串。`dataset_path` 填后端可读取的绝对目录路径，`model_id` 填训练成功时使用的 `model_version`。
+
+```json
+{
+  "dataset_path": "D:\\datasets\\test-001",
+  "model_id": "301AV1.3"
+}
+```
+
+将 200×200 的无标签图片直接放在该目录下。接口只处理这一层的 JPG、JPEG、PNG、PPM、BMP、PGM、TIF、TIFF、WebP 图片。整批完成后返回 HTTP 200，`result_path` 是服务器上结果文件的绝对路径，文件名为 `{目录名}+{模型ID}.json`。不同路径的末级目录同名且模型相同时，结果写入同一个文件。
+
+```json
+{"result_path": "D:\\mulu\\ai-testing\\test-001+301AV1.3.json"}
+```
+
+文件以原图文件名为键。后端通过 `model_id` 查到该模型的训练样本集，读取该样本集的 `labels/class_mapping.json`，将预测索引 `train_index` 对应的 `source_id` 原样写入 `class_id`（例如 `"007"`）。`class_name` 是预测类别，`confidence` 是该类别的概率（0 到 1）。例如：
+
+```json
+{
+  "001.png": {"class_id": "2", "class_name": "黑点", "confidence": 0.972}
+}
+```
+
+服务自动跳过尺寸不是 200×200 的图片，结果 JSON 只包含实际完成推理的图片。如果所有图片都因尺寸被跳过，接口返回 HTTP 200，结果文件内容为 `{}`。同一测试集和模型再次测试成功时会更新同名结果文件。目录中没有支持的图片或图片无法读取时返回 HTTP 422，并保留原有结果。
+
 ### 单张图片推理（直接入口）
 
 ```bash
-python infer_topk.py --data ./data/example.png --checkpoint ./outputs/train/checkpoint-best.pth --class-labels ./configs/class_labels_csd.txt --k 3 --conf 0.7 --output ./outputs/single --device cpu --amp false --num-workers 0
+.\.venv\Scripts\python.exe infer_topk.py --data ./data/example.png --checkpoint ./outputs/train/checkpoint-best.pth --class-labels ./configs/class_labels_csd.txt --k 3 --conf 0.7 --output ./outputs/single --device cpu --amp false --num-workers 0
 ```
 
 ### 文件夹批量推理（推荐入口）
 
 ```bash
-python scripts/copper.py infer --data ./data/images --checkpoint ./outputs/train/checkpoint-best.pth --labels ./configs/class_labels_csd.txt --k 3 --conf 0.7 --batch-size 32 --output ./outputs/inference
+.\.venv\Scripts\python.exe scripts/copper.py infer --data ./data/images --checkpoint ./outputs/train/checkpoint-best.pth --labels ./configs/class_labels_csd.txt --k 3 --conf 0.7 --batch-size 32 --output ./outputs/inference
 ```
 
 输入可以是无标签图片目录，也可以是以真实类别命名的子文件夹。统一入口会在推理之前生成 `manifest.json`，其中保存相对文件路径、文件大小、SHA-256 和符合 200×200 尺寸的样本数量。
@@ -344,13 +380,13 @@ CPU 模式使用 `--device cpu`；直接调用 `infer_topk.py` 时还需 `--amp 
 ### 统一命令
 
 ```bash
-python scripts/copper.py organize --data ./data/images --inference ./outputs/inference --labels ./configs/class_labels_csd.txt --output ./outputs/organized
+.\.venv\Scripts\python.exe scripts/copper.py organize --data ./data/images --inference ./outputs/inference --labels ./configs/class_labels_csd.txt --output ./outputs/organized
 ```
 
 ### 等价的底层命令
 
 ```bash
-python scripts/organize-inference-results.py --data ./data/images --predictions ./outputs/inference/all_predictions.jsonl --summary ./outputs/inference/summary.json --manifest ./outputs/inference/manifest.json --class-labels ./configs/class_labels_csd.txt --output ./outputs/organized
+.\.venv\Scripts\python.exe scripts/organize-inference-results.py --data ./data/images --predictions ./outputs/inference/all_predictions.jsonl --summary ./outputs/inference/summary.json --manifest ./outputs/inference/manifest.json --class-labels ./configs/class_labels_csd.txt --output ./outputs/organized
 ```
 
 ### 按 conf 分流到普通类别与 `(other)` 类别
@@ -410,7 +446,7 @@ outputs/organized/
 - **大量图片被排除：**检查 `excluded_non_200x200.csv`，正式流程不会自动 resize。
 - **整理失败：**检查输入数据与 `manifest.json` 是否一致、`summary.json` 和预测记录数量是否对应。
 - **更新代码：**安装器 `--update` / `-Update` 只对干净的 `portable/standalone` 工作区做快进更新；此分支不会自动合并 `main` 的所有科研改动。
-- **自动化测试：**`python -m unittest discover -s tests -v`。GitHub Actions 在 Windows/Linux 执行语法与离线策略测试；**CI 通过不代表所有真实 GPU 安装验证已经通过**。GPU 与模型前向仍应在目标机器实际测试。
+- **自动化测试：.\.venv\Scripts\python.exe -m unittest discover -s tests -v`。GitHub Actions 在 Windows/Linux 执行语法与离线策略测试；**CI 通过不代表所有真实 GPU 安装验证已经通过**。GPU 与模型前向仍应在目标机器实际测试。
 
 ## 10. 代码来源与许可
 
