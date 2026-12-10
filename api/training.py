@@ -1,8 +1,8 @@
 """Build and reuse dataset artifacts for the local training API."""
-import hashlib
 import json
 import shutil
 import tempfile
+import time
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -25,7 +25,14 @@ def write_json(path, value):
     try:
         with stream:
             json.dump(value, stream, ensure_ascii=False, indent=2)
-        temporary.replace(path)
+        for attempt in range(10):
+            try:
+                temporary.replace(path)
+                break
+            except PermissionError:
+                if attempt == 9:
+                    raise
+                time.sleep(0.1)
     finally:
         temporary.unlink(missing_ok=True)
 
@@ -37,7 +44,7 @@ def read_json(path):
 def read_labels(root):
     file = root / "class_labels_csd.txt"
     if not file.is_file():
-        raise Problem(422, "样本集缺少 class_labels_csd.txt")
+        raise Problem(422, "样本集缺少 class_labels_csd.txt", 10)
     labels = {}
     seen = {}
     for line, raw in enumerate(file.read_text(encoding="utf-8-sig").splitlines(), 1):
@@ -46,12 +53,12 @@ def read_labels(root):
         source_id, sep, category = raw.strip().partition(":")
         source_id, category = source_id.strip(), category.strip()
         if not sep or not source_id or not category or ":" in category:
-            raise Problem(422, "标签格式应为 原始ID:类别名", line=line)
+            raise Problem(422, "标签格式应为 原始ID:类别名", 11, line=line)
         if source_id in seen:
             raise Problem(422, "原始类别 ID 重复", 0, source_id=source_id,
                           occurrences=[seen[source_id], dict(line=line, category=category)])
         if category in labels:
-            raise Problem(422, "类别名称重复", category=category, line=line)
+            raise Problem(422, "类别名称重复", 12, category=category, line=line)
         seen[source_id] = dict(line=line, category=category)
         labels[category] = source_id
     directories = {p.name for p in root.iterdir() if p.is_dir()}
@@ -61,31 +68,19 @@ def read_labels(root):
     return labels
 
 
-def snapshot(root, images, labels):
-    # Include even rejected candidates so changing a dataset cannot reuse an older split.
-    digest = hashlib.sha256()
-    digest.update(json.dumps(labels, sort_keys=True).encode())
-    for paths in images.values():
-        for path in paths:
-            file_hash = hashlib.sha256()
-            with path.open('rb') as handle:
-                for chunk in iter(lambda: handle.read(1024 * 1024), b''):
-                    file_hash.update(chunk)
-            digest.update(path.relative_to(root).as_posix().encode() + b'\0' + file_hash.digest())
-    return digest.hexdigest()
-
-
 def prepare(root, dataset, output, labels, on_filtering):
-    images = pipeline.list_images(root)
-    fingerprint = snapshot(root, images, labels)
+    root = root.resolve()
     manifest = dataset / 'dataset.json'
-    report = 'non_include.csv'
     if manifest.exists():
         previous = read_json(manifest)
-        if previous['fingerprint'] != fingerprint:
-            raise Problem(409, '样本集内容已变化，请使用新的 dataset_id')
-        shutil.copyfile(dataset / 'labels' / report, output / report)
-        return previous['totals']
+        previous_source = previous.get('source_path')
+        if previous_source and Path(previous_source) != root:
+            raise Problem(409, 'dataset_id 已绑定到其他样本集路径，请使用新的 dataset_id', 20,
+                          dataset_id=dataset.name, source_path=previous_source, requested_path=str(root))
+
+    write_json(manifest, dict(dataset_id=dataset.name, source_path=str(root)))
+    images = pipeline.list_images(root)
+    report = 'non_include.csv'
 
     hashes, exclusions = pipeline.scan_images(root, images)
     remaining, conflicts, _ = pipeline.deduplicate(root, images, hashes, exclusions)
@@ -95,7 +90,7 @@ def prepare(root, dataset, output, labels, on_filtering):
                    for name, paths in group.items()} for group in conflicts]
         filename = 'cross_class_duplicates.json'
         write_json(output / filename, groups)
-        raise Problem(409, '跨类别存在重复图像', 1, count=len(groups), first_group=groups[0],
+        raise Problem(409, '跨类别存在重复图像', 1, count=len(groups), first_group=groups[0], groups=groups,
                       report=(output / filename).relative_to(dataset.parents[1]).as_posix())
 
     on_filtering()
@@ -111,14 +106,13 @@ def prepare(root, dataset, output, labels, on_filtering):
         mapping = [dict(train_index=indices[name], source_id=labels[name], class_name=name) for name in classes]
         write_json(train_labels.parent / 'class_mapping.json', mapping)
         shutil.copyfile(output / report, train_labels.parent / report)
-        if read_labels(root) != labels or snapshot(root, pipeline.list_images(root), labels) != fingerprint:
-            raise Problem(409, '准备期间样本集发生变化，请重新提交')
+        if read_labels(root) != labels:
+            raise Problem(409, '准备期间样本集发生变化，请重新提交', 21)
         # dataset.json commits both directories. Recover an interrupted publication on retry.
         for source, target in [(stage / 'data', dataset / 'data'), (train_labels.parent, dataset / 'labels')]:
             if target.exists():
                 target.rename(stage / ('incomplete-' + target.name))
             source.rename(target)
-        write_json(manifest, dict(fingerprint=fingerprint, totals=totals))
     return totals
 
 

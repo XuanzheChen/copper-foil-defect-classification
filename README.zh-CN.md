@@ -241,6 +241,36 @@ configs/class_labels_csd.txt
 
 以下所有示例在项目根目录执行，数据路径和标签应替换成真实目录。示例命令在 Bash/PowerShell 下都可使用；如果没有激活虚拟环境，使用第 0 节说明的 Python 完整路径。
 
+### 开始训练接口的错误码
+
+`POST /api/training-jobs` 成功受理时返回 HTTP 202 和 `error_code: null`。提交失败时，响应包含整数 `error_code`、中文 `message` 和对象 `details`。前端可按下表处理错误。`0` 表示原始类别 ID 重复。
+
+| error_code | HTTP | message |
+|---|---|---|
+| 0 | 422 | 原始类别 ID 重复 |
+| 3 | 422 | 至少需要 2 个类别子目录（实际 N 个） |
+| 5 | 422 | 标签与一级类别目录不一致 |
+| 6 | 409 | 模型版本号已使用 |
+| 7 | 422 | 标识必须是有效的单个文件名或目录名 |
+| 8 | 422 | dataset_path 必须是服务可读取的绝对目录路径 |
+| 9 | 422 | 样本集与 artifacts 必须位于独立目录 |
+| 10 | 422 | 样本集缺少 class_labels_csd.txt |
+| 11 | 422 | 标签格式应为 原始ID:类别名 |
+| 12 | 422 | 类别名称重复 |
+| 13 | 422 | 无法读取样本集或 UTF-8 标签文件 |
+| 14 | 422 或 400 | 请求体不是有效的 JSON（语法错误返回 422，解码失败返回 400） |
+| 15 | 422 | 缺少必填请求字段 |
+| 16 | 422 | 请求字段必须是字符串 |
+| 17 | 422 | 请求体必须是 JSON 对象 |
+| 18 | 500 | 训练任务提交失败 |
+| 23 | 409 | 已有训练进程在执行，请等待 |
+
+多个字段同时校验失败时，顶层返回第一项错误，`details.errors` 和 `detail` 列出每项错误的字段位置、错误码和提示。
+
+错误码 `23` 表示当前已有训练任务在执行，提交接口返回 HTTP 409，请等待该任务完成后再提交。任务受理后的错误通过 `progress_url` 或 `status_url` 查询。`1` 表示跨类别重复图像，`2` 表示训练、打包失败或服务中断，`4` 表示筛选或划分后样本数不足。`19` 表示提交后标签已变更，`20` 表示 `dataset_id` 已绑定到其他样本集路径，`21` 表示准备期间标签发生变化，`22` 表示数据准备阶段发生其他异常。同一 `dataset_id`、同一路径下的样本内容可以调整，服务会重新筛选和划分。
+
+跨类别重复图像的 `details.groups` 包含所有重复组。每组以一级类别文件夹名为键，值为该类别内重复图片相对于原始数据集根目录的路径列表。`details.count` 是重复组数，`details.first_group` 是第一组，`details.report` 是服务端完整清单的路径。
+
 ### 从头训练
 
 ```bash
@@ -319,7 +349,13 @@ configs/class_labels_csd.txt
 
 ### 无标签测试集 HTTP 接口
 
-启动服务 `python -m uvicorn api.main:app`。本机地址为 `http://127.0.0.1:8000/api/testing-jobs`。前端使用 `POST` 发送 `application/json`，请求体只包含两个必填字符串。`dataset_path` 填后端可读取的绝对目录路径，`model_id` 填训练成功时使用的 `model_version`。
+启动服务 `python -m uvicorn api.main:app`。前端使用 `POST` 发送 `application/json`。两个接口使用相同的请求体，`dataset_path` 填后端可读取的绝对目录路径，`model_id` 填训练成功时使用的 `model_version`。
+
+| 本机接口地址 | HTTP 200 响应 |
+|---|---|
+| `http://127.0.0.1:8000/api/testing-jobs/results` | 直接返回按实际类别 ID 分组的 JSON 对象 |
+| `http://127.0.0.1:8000/api/testing-jobs/selected-results` | 仅推理指定图片并直接返回按实际类别 ID 分组的 JSON 对象 |
+| `http://127.0.0.1:8000/api/testing-jobs` | 写入结果文件，返回含 `result_path` 的 JSON 对象 |
 
 ```json
 {
@@ -328,17 +364,45 @@ configs/class_labels_csd.txt
 }
 ```
 
-将 200×200 的无标签图片直接放在该目录下。接口只处理这一层的 JPG、JPEG、PNG、PPM、BMP、PGM、TIF、TIFF、WebP 图片。整批完成后返回 HTTP 200，`result_path` 是服务器上结果文件的绝对路径，文件名为 `{目录名}+{模型ID}.json`。不同路径的末级目录同名且模型相同时，结果写入同一个文件。
+将 200×200 的无标签图片直接放在该目录下。接口只处理这一层的 JPG、JPEG、PNG、PPM、BMP、PGM、TIF、TIFF、WebP 图片。调用 `/api/testing-jobs` 时，`result_path` 是服务器上结果文件的绝对路径，文件名为 `{目录名}+{模型ID}.json`。不同路径的末级目录同名且模型相同时，结果写入同一个文件。
 
 ```json
 {"result_path": "D:\\mulu\\ai-testing\\test-001+301AV1.3.json"}
 ```
 
-文件以原图文件名为键。后端通过 `model_id` 查到该模型的训练样本集，读取该样本集的 `labels/class_mapping.json`，将预测索引 `train_index` 对应的 `source_id` 原样写入 `class_id`（例如 `"007"`）。`class_name` 是预测类别，`confidence` 是该类别的概率（0 到 1）。例如：
+`/api/testing-jobs/results` 的响应体和结果文件使用同一格式，以训练样本集规定的实际类别 ID 为键。后端通过 `model_id` 找到训练样本集，再从 `labels/class_mapping.json` 读取预测索引对应的 `source_id`，保留 `"007"` 等 ID 的前导零。每个出现的类别包含类别名 `class_name` 和样本列表 `samples`。每个样本包含原图名 `image_name`、Top-1 置信度 `confidence`、Top-2 真实类别 ID `second_label`、Top-2 类别名 `second_name` 和 Top-2 置信度 `second_confidence`。
+
+选图接口请求体增加 `image_names` 字符串数组。接口先确认所有文件名都是测试集目录下存在的直接子图片，确认通过后只推理这些图片。若有文件缺失，返回 HTTP 422、`error_code: 31`，并在 `details.missing_images` 中列出缺失名称；非法或重复文件名返回 `error_code: 30`，不支持的图片扩展名返回 `error_code: 32`。
 
 ```json
 {
-  "001.png": {"class_id": "2", "class_name": "黑点", "confidence": 0.972}
+  "dataset_path": "D:\\datasets\\test-001",
+  "model_id": "301AV1.3",
+  "image_names": ["001.png", "003.png"]
+}
+```
+
+```json
+{
+  "2": {
+    "class_name": "黑点",
+    "samples": [
+      {
+        "image_name": "001.png",
+        "confidence": 0.972,
+        "second_label": "1",
+        "second_name": "铜瘤",
+        "second_confidence": 0.272
+      },
+      {
+        "image_name": "003.png",
+        "confidence": 0.86,
+        "second_label": "1",
+        "second_name": "铜瘤",
+        "second_confidence": 0.14
+      }
+    ]
+  }
 }
 ```
 

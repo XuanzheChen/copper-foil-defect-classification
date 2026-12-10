@@ -21,8 +21,8 @@ IMAGE_SIZE = (200, 200)
 # Match torchvision ImageFolder, which reads the generated splits.
 IMAGE_EXTENSIONS = {".jpg", ".jpeg", ".png", ".ppm", ".bmp", ".pgm",
                     ".tif", ".tiff", ".webp"}
-MIN_CLASSES = 6
-MIN_IMAGES_PER_CLASS = 100
+MIN_CLASSES = 2
+MIN_TRAIN_IMAGES = 10
 BATCH_SIZE = 64
 UPDATE_FREQ = 4
 EPOCHS = 200
@@ -93,9 +93,6 @@ def list_images(root):
                 raise ValueError(f"图像或目录是符号链接：{path}")
             if path.is_file() and path.suffix.lower() in IMAGE_EXTENSIONS:
                 paths.append(path)
-        if len(paths) < MIN_IMAGES_PER_CLASS:
-            raise InsufficientSamples(f"每个类别至少需要 {MIN_IMAGES_PER_CLASS} 张图像：{directory}（实际 {len(paths)} 张）",
-                                      "candidates", len(paths), MIN_IMAGES_PER_CLASS, name)
         images[name] = paths
     return images
 
@@ -290,10 +287,9 @@ def run_project(entry, arguments, log_path, on_epoch=None):
 
 
 def validate_training_size(totals):
-    effective_batch = BATCH_SIZE * UPDATE_FREQ
-    if totals["train"] < effective_batch:
-        raise InsufficientSamples(f"训练集有 {totals['train']} 张图像，至少需要 {effective_batch} 张完成一次优化器更新",
-                                  "train_split", totals["train"], effective_batch)
+    if totals["train"] < MIN_TRAIN_IMAGES:
+        raise InsufficientSamples(f"训练集有 {totals['train']} 张图像，至少需要 {MIN_TRAIN_IMAGES} 张",
+                                  "train_split", totals["train"], MIN_TRAIN_IMAGES)
 
 
 def train_and_test(args, labels, totals, classes, epochs, *, train_dir=None, workers=None, on_epoch=None):
@@ -309,8 +305,10 @@ def train_and_test(args, labels, totals, classes, epochs, *, train_dir=None, wor
     if train_dir is None:
         train_dir = output / "train"
         train_dir.mkdir()
-    common = ["--model", "convnextv2_tiny", "--device", "cuda", "--batch_size", str(BATCH_SIZE),
-              "--update_freq", str(UPDATE_FREQ), "--input_size", str(IMAGE_SIZE[0]),
+    batch_size = min(BATCH_SIZE, totals['train']) // 2 * 2  # Mixup requires an even batch.
+    update_freq = min(UPDATE_FREQ, totals['train'] // batch_size)
+    common = ["--model", "convnextv2_tiny", "--device", "cuda", "--batch_size", str(batch_size),
+              "--update_freq", str(update_freq), "--input_size", str(IMAGE_SIZE[0]),
               "--nb_classes", str(classes), "--seed", str(SEED), "--use_amp", "true",
               "--auto_resume", "false"]
     if workers is not None:

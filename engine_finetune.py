@@ -670,7 +670,8 @@ def evaluate(data_loader, model, device, use_amp=False, output_dir=None,
 
     metric_logger.synchronize_between_processes()
     print(
-        "* Acc@1 {top1.global_avg:.3f} Acc@5 {top5.global_avg:.3f} loss {losses.global_avg:.3f}".format(
+        "* Acc@1 {top1.global_avg:.3f} Acc@{k} {top5.global_avg:.3f} loss {losses.global_avg:.3f}".format(
+            k=min(5, output.shape[1]),
             top1=metric_logger.acc1, top5=metric_logger.acc5, losses=metric_logger.loss
         )
     )
@@ -816,6 +817,7 @@ def accuracy(output, target, topk=(1,)):
     Computes the accuracy over the k top predictions for the specified values of k.
     """
     with torch.no_grad():
+        topk = tuple(min(k, output.shape[1]) for k in topk)
         maxk = max(topk)
         batch_size = target.size(0)
 

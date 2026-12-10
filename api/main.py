@@ -1,4 +1,5 @@
 """Start with python -m uvicorn api.main:app from the project root."""
+import logging
 import os
 import re
 import threading
@@ -11,15 +12,17 @@ from typing import Literal
 from urllib.parse import urlencode
 from uuid import uuid4
 
-from fastapi import FastAPI, Request, Response
+from fastapi import APIRouter, FastAPI, Request, Response
 from fastapi.exceptions import RequestValidationError
 from fastapi.exception_handlers import request_validation_exception_handler
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
+from fastapi.routing import APIRoute
 from filelock import FileLock
 from pydantic import BaseModel
+from starlette.exceptions import HTTPException
 
-from .packaging import build_package
+from .packaging import PACKAGE_FORMAT, build_package, package_destination
 from . import inference, training
 from .training import Problem, read_json, write_json
 
@@ -35,13 +38,70 @@ class TrainingRequest(BaseModel):
     model_version: str
 
 
+class TrainingError(BaseModel):
+    error_code: int
+    message: str
+    details: dict
+
+
+class TrainingSubmissionRoute(APIRoute):
+    def get_route_handler(self):
+        handle = super().get_route_handler()
+
+        async def submit(request: Request):
+            try:
+                return await handle(request)
+            except RequestValidationError as exc:
+                reasons = {
+                    'json_invalid': (14, '请求体不是有效的 JSON'),
+                    'missing': (15, '缺少必填请求字段'),
+                    'string_type': (16, '请求字段必须是字符串'),
+                }
+                detail = []
+                for error in exc.errors():
+                    code, message = reasons.get(error['type'], (17, '请求体必须是 JSON 对象'))
+                    detail.append(dict(loc=error['loc'], type=error['type'], msg=error['msg'],
+                                       error_code=code, message=message))
+                first = detail[0]
+                return JSONResponse(dict(error_code=first['error_code'], message=first['message'],
+                                         details={'errors': detail}, detail=detail), status_code=422)
+            except HTTPException as exc:
+                if exc.status_code == 400:
+                    raise Problem(400, '请求体不是有效的 JSON', 14) from exc
+                raise
+            except Problem:
+                raise
+            except Exception:
+                logging.getLogger(__name__).exception('Failed to submit training job')
+                raise Problem(500, '训练任务提交失败', 18)
+
+        return submit
+
+
 class TestingRequest(BaseModel, extra='forbid'):
     dataset_path: str
     model_id: str
 
 
+class SelectedTestingRequest(TestingRequest):
+    image_names: list[str]
+
+
 class TestingResult(BaseModel):
     result_path: str
+
+
+class PredictedSample(BaseModel):
+    image_name: str
+    confidence: float
+    second_label: str
+    second_name: str
+    second_confidence: float
+
+
+class ClassPredictions(BaseModel):
+    class_name: str
+    samples: list[PredictedSample]
 
 
 class TrainingProgress(BaseModel):
@@ -67,10 +127,10 @@ def progress_url(dataset_id, model_version):
     return f'/api/training-jobs/progress?{query}'
 
 
-def validate_name(value):
+def validate_name(value, *, error_code=None):
     if (not re.fullmatch(r'[\w-][\w. -]{0,119}', value) or value.endswith(('.', ' '))
             or PureWindowsPath(value).is_reserved()):
-        raise Problem(422, '标识必须是有效的单个文件名或目录名', value=value)
+        raise Problem(422, '标识必须是有效的单个文件名或目录名', error_code, value=value)
 
 
 def run_job(job, source, expected_labels, dataset, output):
@@ -96,7 +156,7 @@ def run_job(job, source, expected_labels, dataset, output):
     try:
         update('preparing', 202)
         if training.read_labels(source) != expected_labels:
-            raise Problem(409, '提交后标签已变更，请重新提交')
+            raise Problem(409, '提交后标签已变更，请重新提交', 19)
         totals = training.prepare(source, dataset, output, expected_labels,
                                   lambda: update('preparing', 202, phase='筛选'))
         update('training', 202, phase='训练中', split_counts=totals)
@@ -106,10 +166,14 @@ def run_job(job, source, expected_labels, dataset, output):
         if not checkpoint.is_file():
             raise RuntimeError('训练未生成最佳权重')
         classes = read_json(mapping)
+        model_mapping = output / 'class_mapping.json'
+        write_json(model_mapping, classes)
         update('packaging', 202, phase='打包中', remaining_seconds=0, epoch_started=None)
-        destination = MODELS / f"{job['dataset_id']}+{job['model_version']}.exe"
-        model_path = build_package(checkpoint, mapping, destination)
-        update('succeeded', 200, model_path=model_path, checkpoint=relative(checkpoint), class_mapping=relative(mapping),
+        package_name = f"{job['dataset_id']}+{job['model_version']}"
+        destination = package_destination(MODELS, package_name, PACKAGE_FORMAT)
+        model_path = build_package(checkpoint, mapping, destination, PACKAGE_FORMAT)
+        update('succeeded', 200, model_path=model_path, checkpoint=relative(checkpoint),
+               class_mapping=relative(model_mapping),
                class_labels=relative(mapping.with_name('class_labels_csd.txt')), classes=classes)
     except training.pipeline.InsufficientSamples as exc:
         code = 3 if exc.details['stage'] == 'classes' else 4
@@ -121,8 +185,12 @@ def run_job(job, source, expected_labels, dataset, output):
         stage = job['status']
         with (output / 'console.log').open('a', encoding='utf-8') as log:
             traceback.print_exc(file=log)
-        update('failed', 500, error_code=2 if stage in ('training', 'packaging') else None, message=str(exc),
+        update('failed', 500, error_code=2 if stage in ('training', 'packaging') else 22, message=str(exc),
                details=dict(stage=stage, log=relative(output / 'console.log')))
+    finally:
+        with app.state.lock:
+            app.state.active_training = False
+            app.state.active_training_model = None
 
 
 @asynccontextmanager
@@ -133,6 +201,8 @@ async def lifespan(app):
         app.state.lock = threading.Lock()
         app.state.jobs = {}
         app.state.versions = {}
+        app.state.active_training = False
+        app.state.active_training_model = None
         for path in ARTIFACTS.glob('*/outputs/*/job.json'):
             job = read_json(path)
             if job['http_status'] == 202:
@@ -169,16 +239,24 @@ async def validation_response(request: Request, exc: RequestValidationError):
     return await request_validation_exception_handler(request, exc)
 
 
-@app.post('/api/training-jobs', status_code=202)
+training_submission = APIRouter(route_class=TrainingSubmissionRoute)
+
+
+@training_submission.post('/api/training-jobs', status_code=202,
+                          responses={s: {'model': TrainingError} for s in (400, 409, 422, 500)})
 def start_training(body: TrainingRequest):
-    validate_name(body.dataset_id)
-    validate_name(body.model_version)
+    validate_name(body.dataset_id, error_code=7)
+    validate_name(body.model_version, error_code=7)
+    with app.state.lock:
+        if app.state.active_training:
+            raise Problem(409, '已有训练进程在执行，请等待', 23,
+                          model_version=app.state.active_training_model)
     source = Path(body.dataset_path)
     if not source.is_absolute() or not source.is_dir():
-        raise Problem(422, 'dataset_path 必须是服务可读取的绝对目录路径')
+        raise Problem(422, 'dataset_path 必须是服务可读取的绝对目录路径', 8)
     source = source.resolve()
     if source.is_relative_to(ARTIFACTS) or ARTIFACTS.is_relative_to(source):
-        raise Problem(422, '样本集与 artifacts 必须位于独立目录')
+        raise Problem(422, '样本集与 artifacts 必须位于独立目录', 9)
     try:
         labels = training.read_labels(source)
         minimum = training.pipeline.MIN_CLASSES
@@ -186,44 +264,116 @@ def start_training(body: TrainingRequest):
             raise Problem(422, f'至少需要 {minimum} 个类别子目录（实际 {len(labels)} 个）',
                           code=3, stage='classes', actual=len(labels), minimum=minimum, category=None)
     except (OSError, UnicodeError) as exc:
-        raise Problem(422, '无法读取样本集或 UTF-8 标签文件', reason=str(exc)) from exc
+        raise Problem(422, '无法读取样本集或 UTF-8 标签文件', 13, reason=str(exc)) from exc
     dataset = ARTIFACTS / body.dataset_id
     output = dataset / 'outputs' / body.model_version
     with app.state.lock:
+        if app.state.active_training:
+            raise Problem(409, '已有训练进程在执行，请等待', 23,
+                          model_version=app.state.active_training_model)
         if body.model_version.casefold() in app.state.versions or output.exists():
-            raise Problem(409, '模型版本号已使用', model_version=body.model_version)
+            raise Problem(409, '模型版本号已使用', 6, model_version=body.model_version)
         output.mkdir(parents=True)
         job_id = uuid4().hex
         job = dict(job_id=job_id, dataset_id=body.dataset_id, model_version=body.model_version,
                    status='queued', http_status=202, error_code=None, status_url=f'/api/training-jobs/{job_id}',
                    progress_url=progress_url(body.dataset_id, body.model_version), total_epochs=training.pipeline.EPOCHS)
         path = output / 'job.json'
-        write_json(path, job)
+        try:
+            write_json(path, job)
+            app.state.active_training = True
+            app.state.active_training_model = body.model_version
+            app.state.pool.submit(run_job, job.copy(), source, labels, dataset, output)
+        except Exception:
+            app.state.active_training = False
+            app.state.active_training_model = None
+            path.unlink(missing_ok=True)
+            output.rmdir()
+            raise
         app.state.jobs[job_id] = path
         app.state.versions[body.model_version.casefold()] = path
-        app.state.pool.submit(run_job, job.copy(), source, labels, dataset, output)
     return JSONResponse(job, status_code=202, headers={'Location': job['status_url']})
+
+
+app.include_router(training_submission)
+
+
+def resolve_test_model(model_id):
+    validate_name(model_id)
+    with app.state.lock:
+        job_path = app.state.versions.get(model_id.casefold())
+        if job_path is None:
+            raise Problem(404, '找不到模型', model_id=model_id)
+        job = read_json(job_path)
+    if job['status'] != 'succeeded':
+        raise Problem(409, '模型训练尚未成功', model_id=model_id, status=job['status'])
+    checkpoint = job_path.with_name('checkpoint-best.pth')
+    if not checkpoint.is_file():
+        raise Problem(500, '模型缺少推理权重', model_id=model_id)
+    model_mapping = job_path.with_name('class_mapping.json')
+    if model_mapping.is_file():
+        classes = inference.read_class_mapping(model_mapping, job['dataset_id'])
+    else:
+        classes = job.get('classes') or inference.read_dataset_classes(ARTIFACTS / job['dataset_id'])
+    return checkpoint, classes
+
+
+def test_directory(body):
+    source = Path(body.dataset_path)
+    if not source.is_absolute() or not source.is_dir():
+        raise Problem(422, 'dataset_path 必须是服务可读取的绝对目录路径')
+    return source.resolve()
+
+
+def predict_test_directory(body: TestingRequest):
+    source = test_directory(body)
+    checkpoint, classes = resolve_test_model(body.model_id)
+    return source, inference.predict_directory(source, checkpoint, classes)
+
+
+@app.post('/api/testing-jobs/results', response_model=dict[str, ClassPredictions], summary='批量测试并直接返回分类结果')
+def batch_test_results(body: TestingRequest):
+    _, predictions = predict_test_directory(body)
+    return predictions
+
+
+@app.post('/api/testing-jobs/selected-results', response_model=dict[str, ClassPredictions],
+          summary='按图片名筛选并直接返回推理结果')
+def selected_test_results(body: SelectedTestingRequest):
+    source = test_directory(body)
+    names = body.image_names
+    if (not names or len(names) != len(set(names)) or any(
+            not name or name in ('.', '..') or '\0' in name
+            or Path(name).name != name or PureWindowsPath(name).name != name
+            for name in names)):
+        raise Problem(422, '图片名列表不能为空，且必须是互不重复的单层文件名', 30)
+
+    paths = []
+    missing = []
+    for name in names:
+        path = source / name
+        try:
+            resolved = path.resolve(strict=True)
+            if not resolved.is_relative_to(source) or not resolved.is_file():
+                missing.append(name)
+            else:
+                paths.append(resolved)
+        except (OSError, RuntimeError):
+            missing.append(name)
+    if missing:
+        raise Problem(422, '测试集目录缺少指定图片', 31, missing_images=missing)
+
+    unsupported = [path.name for path in paths if path.suffix.lower() not in training.pipeline.IMAGE_EXTENSIONS]
+    if unsupported:
+        raise Problem(422, '指定文件不是支持的图片格式', 32, unsupported_images=unsupported)
+
+    checkpoint, classes = resolve_test_model(body.model_id)
+    return inference.predict_images(paths, checkpoint, classes)
 
 
 @app.post('/api/testing-jobs', response_model=TestingResult, summary='批量测试无标签图片')
 def batch_test(body: TestingRequest):
-    validate_name(body.model_id)
-    source = Path(body.dataset_path)
-    if not source.is_absolute() or not source.is_dir():
-        raise Problem(422, 'dataset_path 必须是服务可读取的绝对目录路径')
-    source = source.resolve()
-    with app.state.lock:
-        job_path = app.state.versions.get(body.model_id.casefold())
-        if job_path is None:
-            raise Problem(404, '找不到模型', model_id=body.model_id)
-        job = read_json(job_path)
-    if job['status'] != 'succeeded':
-        raise Problem(409, '模型训练尚未成功', model_id=body.model_id, status=job['status'])
-    checkpoint = job_path.with_name('checkpoint-best.pth')
-    if not checkpoint.is_file():
-        raise Problem(500, '模型缺少推理权重', model_id=body.model_id)
-    classes = inference.read_dataset_classes(ARTIFACTS / job['dataset_id'])
-    predictions = inference.predict_directory(source, checkpoint, classes)
+    source, predictions = predict_test_directory(body)
     destination = TEST_RESULTS / f'{source.name or "root"}+{body.model_id}.json'
     try:
         destination.parent.mkdir(parents=True, exist_ok=True)

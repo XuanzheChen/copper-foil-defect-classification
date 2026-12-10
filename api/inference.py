@@ -7,9 +7,9 @@ from prepare_train_csd import IMAGE_EXTENSIONS, IMAGE_SIZE
 from .training import Problem, read_json
 
 
-def read_dataset_classes(dataset):
+def read_class_mapping(path, dataset_id):
     try:
-        rows = read_json(dataset / 'labels' / 'class_mapping.json')
+        rows = read_json(path)
         if not isinstance(rows, list) or not rows:
             raise ValueError('类别映射为空或格式无效')
         classes = sorted(rows, key=lambda row: row['train_index'])
@@ -22,7 +22,11 @@ def read_dataset_classes(dataset):
             raise ValueError('实际类别 ID 重复')
         return classes
     except (OSError, ValueError, TypeError, KeyError) as exc:
-        raise Problem(500, '无法读取训练样本集的类别映射', dataset_id=dataset.name, reason=str(exc)) from exc
+        raise Problem(500, '无法读取训练样本集的类别映射', dataset_id=dataset_id, reason=str(exc)) from exc
+
+
+def read_dataset_classes(dataset):
+    return read_class_mapping(dataset / 'labels' / 'class_mapping.json', dataset.name)
 
 
 def load_classifier(checkpoint_path, class_count):
@@ -45,7 +49,10 @@ def predict_directory(source, checkpoint, classes):
         raise Problem(422, '无法读取测试集目录', dataset_path=str(source)) from exc
     if not paths:
         raise Problem(422, '测试集目录下没有支持的图片')
+    return predict_images(paths, checkpoint, classes)
 
+
+def predict_images(paths, checkpoint, classes):
     import torch
     from datasets import ImageSizeMismatch, build_transform, load_grayscale_image
     from PIL import Image
@@ -53,7 +60,7 @@ def predict_directory(source, checkpoint, classes):
     device = torch.device('cuda' if torch.cuda.is_available() else 'cpu')
     model = load_classifier(checkpoint, len(classes)).to(device)
     transform = build_transform(False, SimpleNamespace(input_size=IMAGE_SIZE[0]))
-    results = {}
+    samples_by_class = [[] for _ in classes]
     batch_size = 32
     with torch.inference_mode():
         for start in range(0, len(paths), batch_size):
@@ -72,9 +79,20 @@ def predict_directory(source, checkpoint, classes):
             logits = model(torch.stack(tensors).to(device))
             if not torch.isfinite(logits).all():
                 raise Problem(500, '模型输出包含无效数值')
-            confidence, indices = logits.softmax(dim=1).max(dim=1)
-            for path, index, score in zip(accepted_paths, indices.tolist(), confidence.tolist()):
-                category = classes[index]
-                results[path.name] = dict(class_id=category['source_id'], class_name=category['class_name'],
-                                          confidence=score)
-    return results
+            probabilities = logits.softmax(dim=1)
+            top_confidences, top_indices = probabilities.topk(2, dim=1)
+            for path, indices, scores in zip(
+                    accepted_paths, top_indices.tolist(), top_confidences.tolist()):
+                index, second_index = indices
+                confidence, second_confidence = scores
+                samples_by_class[index].append({
+                    'image_name': path.name,
+                    'confidence': confidence,
+                    'second_label': classes[second_index]['source_id'],
+                    'second_name': classes[second_index]['class_name'],
+                    'second_confidence': second_confidence,
+                })
+    return {
+        category['source_id']: {'class_name': category['class_name'], 'samples': samples}
+        for category, samples in zip(classes, samples_by_class) if samples
+    }
