@@ -1,6 +1,8 @@
 """Build the downloadable Windows distribution from this job's best weights."""
 import os
+from errno import EXDEV
 from pathlib import Path
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -12,6 +14,7 @@ PACKAGE_FORMAT = 'exe'
 PACKAGE_FORMATS = {
     'exe': ('.exe', '--onefile'),
     'zip': ('.zip', '--onedir'),
+    'installer': ('-setup.exe', '--onedir'),
 }
 
 
@@ -23,6 +26,18 @@ def package_destination(directory, name, package_format=PACKAGE_FORMAT):
     return directory / f'{name}{extension}'
 
 
+def publish_package(package, destination):
+    try:
+        package.rename(destination)
+    except OSError as exc:
+        if exc.errno != EXDEV:
+            raise
+        with tempfile.TemporaryDirectory(prefix='.publish-', dir=destination.parent) as temporary:
+            staged_package = Path(temporary) / 'package'
+            shutil.copyfile(package, staged_package)
+            staged_package.rename(destination)
+
+
 def build_package(checkpoint, mapping, destination, package_format=PACKAGE_FORMAT):
     try:
         _, pyinstaller_mode = PACKAGE_FORMATS[package_format]
@@ -32,35 +47,68 @@ def build_package(checkpoint, mapping, destination, package_format=PACKAGE_FORMA
     if destination.exists():
         raise FileExistsError(f'模型包已存在：{destination}')
     log_path = checkpoint.parent / 'package.log'
-    with tempfile.TemporaryDirectory(dir=destination.parent) as temporary, log_path.open('w', encoding='utf-8') as log:
+    with log_path.open('w', encoding='utf-8') as log, tempfile.TemporaryDirectory(prefix='copper-') as temporary:
         stage = Path(temporary)
-        onnx = stage / 'copper_classifier.onnx'
-        commands = [
-            [sys.executable, '-m', 'api.export_onnx', checkpoint, onnx, str(len(read_json(mapping)))],
-            [sys.executable, '-m', 'PyInstaller', pyinstaller_mode, '--console', '--noupx', '--noconfirm',
-             '--name', 'CopperFoilClassifier', '--distpath', stage / 'dist', '--workpath', stage / 'build',
-             '--specpath', stage, '--add-data', f'{mapping};configs', '--add-data', f'{onnx};weights',
-             '--collect-binaries', 'onnxruntime', '--exclude-module', 'torch', '--exclude-module', 'torchvision',
-             '--exclude-module', 'timm', '--exclude-module', 'onnx', PROJECT / 'api' / 'api_server.py'],
-        ]
-        for command in commands:
-            run = subprocess.run(command, cwd=PROJECT, env={**os.environ, 'PYTHONIOENCODING': 'utf-8',
-                                 'PYINSTALLER_CONFIG_DIR': str(stage / 'cache')}, stdout=log, stderr=subprocess.STDOUT)
+        environment = {**os.environ, 'PYTHONIOENCODING': 'utf-8', 'PYINSTALLER_CONFIG_DIR': str(stage / 'cache')}
+
+        def run_command(label, command):
+            print(f'\n[{label}]', file=log, flush=True)
+            try:
+                run = subprocess.run(command, cwd=PROJECT, env=environment, stdout=log, stderr=subprocess.STDOUT)
+            except OSError as exc:
+                raise RuntimeError(f'{label} 无法启动，详见 {log_path}') from exc
             if run.returncode:
-                raise RuntimeError(f'{command[2]} 失败，详见 {log_path}')
-        distribution = stage / 'dist' / 'CopperFoilClassifier'
-        if package_format == 'exe':
-            executable = stage / 'dist' / 'CopperFoilClassifier.exe'
-            executable.rename(destination)
-        else:
-            executable = distribution / 'CopperFoilClassifier.exe'
-            internal = distribution / '_internal'
-            if not executable.is_file() or not internal.is_dir():
-                raise RuntimeError('PyInstaller 未生成完整的目录版程序')
-            archive_path = stage / 'CopperFoilClassifier.zip'
-            with ZipFile(archive_path, 'w', ZIP_DEFLATED, compresslevel=1) as archive:
-                for path in sorted(distribution.rglob('*')):
-                    if path.is_file():
-                        archive.write(path, path.relative_to(distribution).as_posix())
-            archive_path.rename(destination)
+                raise RuntimeError(f'{label} 失败，详见 {log_path}')
+
+        try:
+            package = build_in_stage(checkpoint, mapping, package_format, pyinstaller_mode, stage, run_command)
+            publish_package(package, destination)
+        except Exception as exc:
+            print(f'\n{exc}', file=log, flush=True)
+            if exc.__cause__ is not None:
+                print(exc.__cause__, file=log, flush=True)
+            raise
     return str(destination)
+
+
+def build_in_stage(checkpoint, mapping, package_format, pyinstaller_mode, stage, run_command):
+    if package_format == 'installer':
+        compiler = os.getenv('COPPER_MAKENSIS_PATH') or shutil.which('makensis.exe')
+        if not compiler or not Path(compiler).is_file():
+            raise RuntimeError('请将 COPPER_MAKENSIS_PATH 设置为训练服务器上的 makensis.exe 路径')
+        compiler = Path(compiler).resolve()
+
+    onnx = stage / 'copper_classifier.onnx'
+    run_command('api.export_onnx', [
+        sys.executable, '-m', 'api.export_onnx', checkpoint, onnx, str(len(read_json(mapping))),
+    ])
+    run_command('PyInstaller', [
+        sys.executable, '-m', 'PyInstaller', pyinstaller_mode, '--console', '--noupx', '--noconfirm',
+        '--name', 'CopperFoilClassifier', '--distpath', stage / 'dist', '--workpath', stage / 'build',
+        '--specpath', stage, '--add-data', f'{mapping};configs', '--add-data', f'{onnx};weights',
+        '--collect-binaries', 'onnxruntime', '--exclude-module', 'torch', '--exclude-module', 'torchvision',
+        '--exclude-module', 'timm', '--exclude-module', 'onnx', PROJECT / 'api' / 'api_server.py',
+    ])
+    if package_format == 'exe':
+        return stage / 'dist' / 'CopperFoilClassifier.exe'
+
+    distribution = stage / 'dist' / 'CopperFoilClassifier'
+    if not (distribution / 'CopperFoilClassifier.exe').is_file() or not (distribution / '_internal').is_dir():
+        raise RuntimeError('PyInstaller 未生成完整的目录版程序')
+    if package_format == 'installer':
+        output = stage / 'setup'
+        output.mkdir()
+        script = stage / 'installer.nsi'
+        shutil.copyfile(Path(__file__).with_name('installer.nsi'), script)
+        run_command('NSIS', [compiler, '/V3', script])
+        installer = output / 'CopperFoilClassifier-setup.exe'
+        if not installer.is_file() or not installer.stat().st_size or set(output.iterdir()) != {installer}:
+            raise RuntimeError('NSIS 未生成完整的单文件安装包')
+        return installer
+
+    archive_path = stage / 'CopperFoilClassifier.zip'
+    with ZipFile(archive_path, 'w', ZIP_DEFLATED, compresslevel=1) as archive:
+        for path in sorted(distribution.rglob('*')):
+            if path.is_file():
+                archive.write(path, path.relative_to(distribution).as_posix())
+    return archive_path

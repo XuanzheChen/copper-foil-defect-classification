@@ -203,7 +203,7 @@ class TrainingHTTPTest(unittest.TestCase):
             payload = dict(dataset_path=str(source), dataset_id='sample', model_version=version)
             return self.request('/api/training-jobs', {**payload, **fields})
 
-        def result(version, expected_http, expected_code, **fields):
+        def result(version, expected_http, expected_code, *, package_suffix='.exe', **fields):
             code, body = submit(version, **fields)
             self.assertEqual(code, 202, body)
             self.assertIsNone(body['error_code'])
@@ -232,14 +232,14 @@ class TrainingHTTPTest(unittest.TestCase):
             self.assertEqual((progress_code, progress['code']), (202, 202))
             if code == 200:
                 self.assertIsNone(progress['error_code'])
-                exported = root / 'models' / f'sample+{version}.exe'
+                exported = root / 'models' / f'sample+{version}{package_suffix}'
                 self.assertEqual(progress['model_path'], str(exported))
                 self.assertTrue(exported.is_file())
                 self.assertNotIn('download_url', progress)
                 self.assertNotIn('download_url', state)
                 with exported.open('rb') as executable:
                     self.assertEqual(executable.read(2), b'MZ')
-                if real:
+                if real and package_suffix == '.exe':
                     self.verify_client(exported, source / 'z' / '0.png', ids)
                 self.assertEqual(progress['status'], '训练结束')
                 self.assertEqual(progress['current_epoch'], 2)
@@ -366,24 +366,34 @@ class TrainingHTTPTest(unittest.TestCase):
 
         real = os.getenv('COPPER_TEST_REAL_CUDA') == '1'
         def mock_package(checkpoint, mapping, destination, package_format):
-            self.assertEqual(package_format, 'exe')
+            expected_format = 'installer' if destination.name.endswith('-setup.exe') else 'exe'
+            self.assertEqual(package_format, expected_format)
             destination.parent.mkdir(exist_ok=True)
             destination.write_bytes(b'MZ-test')
             return str(destination)
-        with patch.object(main, 'build_package', main.build_package if real else mock_package), patch.object(training.pipeline, 'EPOCHS', 2), patch.object(training, 'train', training.train if real else finish):
+        with patch.object(main, 'TRAINING_PACKAGE_FORMAT', 'exe'), \
+                patch.object(main, 'build_package', main.build_package if real else mock_package), \
+                patch.object(training.pipeline, 'EPOCHS', 2), \
+                patch.object(training, 'train', training.train if real else finish):
             state = result('success', 200, None)
+        with patch.object(main, 'TRAINING_PACKAGE_FORMAT', 'installer'), \
+                patch.object(main, 'build_package', mock_package), patch.object(training, 'train', finish):
+            result('installer', 200, None, package_suffix='-setup.exe')
         self.assertEqual(state['split_counts'], {'train': 10, 'val': 2})
         self.assertTrue((root / state['checkpoint']).is_file())
         manifest = training.read_json(root / 'artifacts' / 'sample' / 'dataset.json')
         self.assertEqual(manifest, {'dataset_id': 'sample', 'source_path': str(source.resolve())})
         self.verify_batch_testing(root, state['classes'])
-        with patch.object(training, 'train', finish), patch.object(main, 'build_package', side_effect=PermissionError('packaging denied')):
+        with patch.object(main, 'TRAINING_PACKAGE_FORMAT', 'installer'), \
+                patch.object(training, 'train', finish), \
+                patch.object(main, 'build_package', side_effect=PermissionError('packaging denied')):
             result('export-failure', 500, 2)
-        self.assertFalse((root / 'models' / 'sample+export-failure.exe').exists())
+        self.assertFalse((root / 'models' / 'sample+export-failure-setup.exe').exists())
         code, body = submit('success')
         self.assertEqual((code, body['error_code'], body['message']), (409, 6, '模型版本号已使用'))
         labels.write_text(labels.read_text().replace('007:', '999:'))
-        with patch.object(training, 'train', finish), patch.object(main, 'build_package', mock_package):
+        with patch.object(main, 'TRAINING_PACKAGE_FORMAT', 'exe'), \
+                patch.object(training, 'train', finish), patch.object(main, 'build_package', mock_package):
             changed = result('changed', 200, None)
         self.assertEqual(changed['classes'][0]['source_id'], '999')
         previous_classes = main.resolve_test_model('success')[1]

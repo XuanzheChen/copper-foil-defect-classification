@@ -22,12 +22,13 @@ from filelock import FileLock
 from pydantic import BaseModel
 from starlette.exceptions import HTTPException
 
-from .packaging import PACKAGE_FORMAT, build_package, package_destination
+from .packaging import build_package, package_destination
 from . import inference, training
 from .training import Problem, read_json, write_json
 
 ARTIFACTS = training.PROJECT / 'artifacts'
 MODELS = Path(r'D:\mulu\ai-training\models')
+TRAINING_PACKAGE_FORMAT = 'installer'
 TEST_RESULTS = Path(r'D:\mulu\ai-testing')
 PROGRESS_ROUTE = '/api/training-jobs/progress'
 
@@ -170,8 +171,9 @@ def run_job(job, source, expected_labels, dataset, output):
         write_json(model_mapping, classes)
         update('packaging', 202, phase='打包中', remaining_seconds=0, epoch_started=None)
         package_name = f"{job['dataset_id']}+{job['model_version']}"
-        destination = package_destination(MODELS, package_name, PACKAGE_FORMAT)
-        model_path = build_package(checkpoint, mapping, destination, PACKAGE_FORMAT)
+        package_format = TRAINING_PACKAGE_FORMAT
+        destination = package_destination(MODELS, package_name, package_format)
+        model_path = build_package(checkpoint, mapping, destination, package_format)
         update('succeeded', 200, model_path=model_path, checkpoint=relative(checkpoint),
                class_mapping=relative(model_mapping),
                class_labels=relative(mapping.with_name('class_labels_csd.txt')), classes=classes)

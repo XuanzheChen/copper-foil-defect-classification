@@ -271,6 +271,8 @@ configs/class_labels_csd.txt
 
 跨类别重复图像的 `details.groups` 包含所有重复组。每组以一级类别文件夹名为键，值为该类别内重复图片相对于原始数据集根目录的路径列表。`details.count` 是重复组数，`details.first_group` 是第一组，`details.report` 是服务端完整清单的路径。
 
+训练产物格式由 `api/main.py` 中的 `TRAINING_PACKAGE_FORMAT` 决定，当前调试值为 `installer`。启动训练服务前，将 `COPPER_MAKENSIS_PATH` 设为服务器上 NSIS 编译器 `makensis.exe` 的完整路径，也可以将编译器所在目录加入 `PATH`。打包成功后，进度接口的 `model_path` 指向 `<dataset_id>+<model_version>-setup.exe`。双击安装包选择路径，即可离线安装 `CopperFoilClassifier.exe` 和 `_internal`。选择已有安装目录会替换包内同名文件。打包失败可查看本次训练输出目录中的 `package.log`。
+
 ### 从头训练
 
 ```bash
