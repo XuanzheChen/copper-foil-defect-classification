@@ -25,6 +25,10 @@ class PackagingTests(unittest.TestCase):
             packaging.package_destination(directory, 'dataset+version', 'installer'),
             directory / 'dataset+version-setup.exe',
         )
+        self.assertEqual(
+            packaging.package_destination(directory, 'dataset+version', 'gold-installer'),
+            directory / 'dataset+version-gold-setup.exe',
+        )
 
     def test_zip_contains_onedir_executable_and_internal_files(self):
         with tempfile.TemporaryDirectory() as temporary:
@@ -146,6 +150,36 @@ class PackagingTests(unittest.TestCase):
 
             self.assertFalse(destination.exists())
             self.assertIn('compiler diagnostics', checkpoint.with_name('package.log').read_text(encoding='utf-8'))
+
+    def test_gold_installer_packages_cuda_entry_and_rooted_payload(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            stage = Path(temporary)
+            mapping = stage / 'class_mapping.json'
+            mapping.write_text('[]', encoding='utf-8')
+            compiler = stage / 'makensis.exe'
+            compiler.touch()
+            distribution = stage / 'dist' / 'CopperFoilClassifier'
+            commands = []
+
+            def run(label, command):
+                commands.append(label)
+                if label == 'PyInstaller':
+                    self.assertEqual(command[-1].name, 'gold_server.py')
+                    self.assertIn('--onedir', command)
+                    (distribution / '_internal').mkdir(parents=True)
+                    (distribution / 'CopperFoilClassifier.exe').touch()
+                elif label == 'payload.zip':
+                    self.assertEqual(command[-3:], ['-C', distribution.parent, distribution.name])
+                    (stage / 'payload.zip').write_bytes(b'ZIP')
+                elif label == 'NSIS':
+                    self.assertIn('/DGOLD_PAYLOAD', command)
+                    (stage / 'setup' / 'CopperFoilClassifier-setup.exe').write_bytes(b'MZ-ZIP')
+
+            with patch.dict(packaging.os.environ, COPPER_MAKENSIS_PATH=str(compiler)):
+                installer = packaging.build_in_stage(stage / 'checkpoint-best.pth', mapping, 'gold-installer',
+                                                     '--onedir', stage, run)
+            self.assertEqual(installer.read_bytes(), b'MZ-ZIP')
+            self.assertEqual(commands, ['api.export_onnx', 'PyInstaller', 'payload.zip', 'NSIS'])
 
     def test_publish_across_drives_stages_copy_before_renaming(self):
         with tempfile.TemporaryDirectory() as temporary:

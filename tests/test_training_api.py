@@ -366,7 +366,7 @@ class TrainingHTTPTest(unittest.TestCase):
 
         real = os.getenv('COPPER_TEST_REAL_CUDA') == '1'
         def mock_package(checkpoint, mapping, destination, package_format):
-            expected_format = 'installer' if destination.name.endswith('-setup.exe') else 'exe'
+            expected_format = 'gold-installer' if destination.name.endswith('-gold-setup.exe') else 'exe'
             self.assertEqual(package_format, expected_format)
             destination.parent.mkdir(exist_ok=True)
             destination.write_bytes(b'MZ-test')
@@ -376,9 +376,8 @@ class TrainingHTTPTest(unittest.TestCase):
                 patch.object(training.pipeline, 'EPOCHS', 2), \
                 patch.object(training, 'train', training.train if real else finish):
             state = result('success', 200, None)
-        with patch.object(main, 'TRAINING_PACKAGE_FORMAT', 'installer'), \
-                patch.object(main, 'build_package', mock_package), patch.object(training, 'train', finish):
-            result('installer', 200, None, package_suffix='-setup.exe')
+        with patch.object(main, 'build_package', mock_package), patch.object(training, 'train', finish):
+            result('gold-installer', 200, None, package_suffix='-gold-setup.exe')
         self.assertEqual(state['split_counts'], {'train': 10, 'val': 2})
         self.assertTrue((root / state['checkpoint']).is_file())
         manifest = training.read_json(root / 'artifacts' / 'sample' / 'dataset.json')

@@ -28,7 +28,7 @@ from .training import Problem, read_json, write_json
 
 ARTIFACTS = training.PROJECT / 'artifacts'
 MODELS = Path(r'D:\mulu\ai-training\models')
-TRAINING_PACKAGE_FORMAT = 'installer'
+TRAINING_PACKAGE_FORMAT = 'gold-installer'
 TEST_RESULTS = Path(r'D:\mulu\ai-testing')
 PROGRESS_ROUTE = '/api/training-jobs/progress'
 

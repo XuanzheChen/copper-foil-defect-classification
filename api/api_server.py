@@ -6,6 +6,8 @@ It intentionally does not accept multipart forms, paths, JSON, or base64.
 """
 
 import argparse
+from contextlib import redirect_stdout
+from io import StringIO
 from datetime import datetime, timezone
 import json
 import logging
@@ -189,8 +191,30 @@ class Classifier:
             time.perf_counter() - phase_started_at,
         )
 
+        if device == "auto":
+            ort.set_default_logger_severity(4)
+            messages = StringIO()
+            try:
+                with redirect_stdout(messages):
+                    self.open_session(checkpoint, "cuda", warmup=True)
+            except Exception as exc:
+                logging.warning("CUDA startup failed; trying CPU: %s", exc)
+                self.open_session(checkpoint, "cpu", warmup=True)
+            finally:
+                if messages.getvalue().strip():
+                    logging.info("ONNX Runtime: %s", messages.getvalue().strip())
+        else:
+            self.open_session(checkpoint, device)
+        model_output = self.session.get_outputs()[0]
+        output_classes = model_output.shape[-1] if model_output.shape else None
+        if isinstance(output_classes, int) and output_classes != len(self.classes):
+            raise ValueError(f"model outputs {output_classes} classes, but {len(self.classes)} are defined")
+        self.mean = np.asarray([0.485, 0.456, 0.406], dtype=np.float32).reshape(3, 1, 1)
+        self.std = np.asarray([0.229, 0.224, 0.225], dtype=np.float32).reshape(3, 1, 1)
+        self.lock = threading.Lock()
+
+    def open_session(self, checkpoint, device, warmup=False):
         phase_started_at = time.perf_counter()
-        self.device = device
         cuda_dll_dir = add_torch_cuda_dll_directory() if device == "cuda" else None
         available_providers = ort.get_available_providers()
         if device == "cuda":
@@ -205,29 +229,32 @@ class Classifier:
         logging.info(
             "startup phase=check_device elapsed_seconds=%.3f device=%s available_providers=%s cuda_dll_dir=%s",
             time.perf_counter() - phase_started_at,
-            self.device,
+            device,
             available_providers,
             cuda_dll_dir,
         )
 
         phase_started_at = time.perf_counter()
-        self.session = ort.InferenceSession(str(checkpoint), providers=providers)
-        active_providers = self.session.get_providers()
+        options = ort.SessionOptions()
+        if warmup:
+            options.log_severity_level = 4
+        session = ort.InferenceSession(str(checkpoint), sess_options=options, providers=providers)
+        active_providers = session.get_providers()
         if device == "cuda" and (not active_providers or active_providers[0] != "CUDAExecutionProvider"):
             raise RuntimeError("ONNX model did not activate CUDAExecutionProvider")
-        self.input_name = self.session.get_inputs()[0].name
-        self.output_name = self.session.get_outputs()[0].name
+        input_name = session.get_inputs()[0].name
+        output_name = session.get_outputs()[0].name
+        if warmup:
+            session.disable_fallback()
+            session.run([output_name], {input_name: np.zeros((1, 3, 200, 200), dtype=np.float32)})
+        self.session = session
+        self.device = device
+        self.input_name = input_name
+        self.output_name = output_name
         logging.info(
             "startup phase=create_onnx_session elapsed_seconds=%.3f active_providers=%s",
             time.perf_counter() - phase_started_at,
             active_providers,
-        )
-        self.mean = np.asarray([0.485, 0.456, 0.406], dtype=np.float32).reshape(3, 1, 1)
-        self.std = np.asarray([0.229, 0.224, 0.225], dtype=np.float32).reshape(3, 1, 1)
-        self.lock = threading.Lock()
-        logging.info(
-            "startup phase=finalize_classifier elapsed_seconds=%.3f",
-            time.perf_counter() - phase_started_at,
         )
 
     def predict(self, image_bytes):
@@ -334,14 +361,14 @@ class RequestHandler(BaseHTTPRequestHandler):
         logging.info("%s - %s", self.address_string(), fmt % args)
 
 
-def main():
+def main(default_device="cpu"):
     main_started_at = time.perf_counter()
     parser = argparse.ArgumentParser(description="Copper-foil defect classification HTTP service")
     parser.add_argument("--checkpoint", default=str(APP_ROOT / "weights" / "copper_classifier.onnx"))
     parser.add_argument("--class-labels", default=str(APP_ROOT / "configs" / "class_mapping.json"))
     parser.add_argument("--host", default="127.0.0.1")
     parser.add_argument("--port", type=int, default=8000)
-    parser.add_argument("--device", choices=("cpu", "cuda"), default="cpu")
+    parser.add_argument("--device", choices=("auto", "cpu", "cuda"), default=default_device)
     default_log_path = (
         Path(sys.executable).resolve().with_name("api_server.log")
         if getattr(sys, "frozen", False)
@@ -391,7 +418,7 @@ def main():
         time.perf_counter() - phase_started_at,
     )
     url = f"http://{args.host}:{args.port}/"
-    logging.info("listening on %s (device=%s)", url, args.device)
+    logging.info("listening on %s (device=%s)", url, classifier.device)
     try:
         launch_started_ns = int(os.environ["COPPER_LAUNCH_STARTED_NS"])
         startup_elapsed_seconds = (time.time_ns() - launch_started_ns) / 1_000_000_000

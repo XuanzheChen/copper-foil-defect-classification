@@ -15,6 +15,7 @@ PACKAGE_FORMATS = {
     'exe': ('.exe', '--onefile'),
     'zip': ('.zip', '--onedir'),
     'installer': ('-setup.exe', '--onedir'),
+    'gold-installer': ('-gold-setup.exe', '--onedir'),
 }
 
 
@@ -72,7 +73,8 @@ def build_package(checkpoint, mapping, destination, package_format=PACKAGE_FORMA
 
 
 def build_in_stage(checkpoint, mapping, package_format, pyinstaller_mode, stage, run_command):
-    if package_format == 'installer':
+    gold = package_format == 'gold-installer'
+    if gold or package_format == 'installer':
         compiler = os.getenv('COPPER_MAKENSIS_PATH') or shutil.which('makensis.exe')
         if not compiler or not Path(compiler).is_file():
             raise RuntimeError('请将 COPPER_MAKENSIS_PATH 设置为训练服务器上的 makensis.exe 路径')
@@ -87,7 +89,8 @@ def build_in_stage(checkpoint, mapping, package_format, pyinstaller_mode, stage,
         '--name', 'CopperFoilClassifier', '--distpath', stage / 'dist', '--workpath', stage / 'build',
         '--specpath', stage, '--add-data', f'{mapping};configs', '--add-data', f'{onnx};weights',
         '--collect-binaries', 'onnxruntime', '--exclude-module', 'torch', '--exclude-module', 'torchvision',
-        '--exclude-module', 'timm', '--exclude-module', 'onnx', PROJECT / 'api' / 'api_server.py',
+        '--exclude-module', 'timm', '--exclude-module', 'onnx',
+        PROJECT / 'api' / ('gold_server.py' if gold else 'api_server.py'),
     ])
     if package_format == 'exe':
         return stage / 'dist' / 'CopperFoilClassifier.exe'
@@ -95,15 +98,22 @@ def build_in_stage(checkpoint, mapping, package_format, pyinstaller_mode, stage,
     distribution = stage / 'dist' / 'CopperFoilClassifier'
     if not (distribution / 'CopperFoilClassifier.exe').is_file() or not (distribution / '_internal').is_dir():
         raise RuntimeError('PyInstaller 未生成完整的目录版程序')
-    if package_format == 'installer':
+    if gold or package_format == 'installer':
         output = stage / 'setup'
         output.mkdir()
         script = stage / 'installer.nsi'
         shutil.copyfile(Path(__file__).with_name('installer.nsi'), script)
-        run_command('NSIS', [compiler, '/V3', script])
+        if gold:
+            run_command('payload.zip', ['tar.exe', '-a', '-c', '-f', stage / 'payload.zip',
+                                        '-C', distribution.parent, distribution.name])
+            run_command('NSIS', [compiler, '/V3', '/DGOLD_PAYLOAD', script])
+        else:
+            run_command('NSIS', [compiler, '/V3', script])
         installer = output / 'CopperFoilClassifier-setup.exe'
         if not installer.is_file() or not installer.stat().st_size or set(output.iterdir()) != {installer}:
-            raise RuntimeError('NSIS 未生成完整的单文件安装包')
+            raise RuntimeError('未生成完整的单文件安装包')
+        if gold and installer.stat().st_size <= (stage / 'payload.zip').stat().st_size:
+            raise RuntimeError('安装包未包含完整的 payload.zip')
         return installer
 
     archive_path = stage / 'CopperFoilClassifier.zip'
