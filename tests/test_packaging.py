@@ -127,7 +127,7 @@ class PackagingTests(unittest.TestCase):
                     Path(command[4]).write_bytes(b'onnx')
                 return SimpleNamespace(returncode=0)
 
-            with patch.dict(packaging.os.environ, COPPER_MAKENSIS_PATH=str(compiler)), \
+            with patch.object(packaging, 'MAKENSIS_PATH', compiler), \
                     patch.object(packaging.subprocess, 'run', side_effect=run):
                 self.assertEqual(packaging.build_package(checkpoint, mapping, destination, 'installer'), str(destination))
 
@@ -143,7 +143,7 @@ class PackagingTests(unittest.TestCase):
                     return SimpleNamespace(returncode=2)
                 return run(command, **kwargs)
 
-            with patch.dict(packaging.os.environ, COPPER_MAKENSIS_PATH=str(compiler)), \
+            with patch.object(packaging, 'MAKENSIS_PATH', compiler), \
                     patch.object(packaging.subprocess, 'run', side_effect=fail_compiler):
                 with self.assertRaisesRegex(RuntimeError, 'NSIS'):
                     packaging.build_package(checkpoint, mapping, destination, 'installer')
@@ -177,7 +177,7 @@ class PackagingTests(unittest.TestCase):
                                      Path(packaging.__file__).with_name('gold_install.ps1').read_bytes())
                     (stage / 'setup' / 'CopperFoilClassifier-setup.exe').write_bytes(b'MZ-ZIP')
 
-            with patch.dict(packaging.os.environ, COPPER_MAKENSIS_PATH=str(compiler)):
+            with patch.object(packaging, 'MAKENSIS_PATH', compiler):
                 installer = packaging.build_in_stage(stage / 'checkpoint-best.pth', mapping, 'gold-installer',
                                                      '--onedir', stage, run)
             self.assertEqual(installer.read_bytes(), b'MZ-ZIP')

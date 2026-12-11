@@ -11,6 +11,7 @@ from zipfile import ZIP_DEFLATED, ZipFile
 from .training import PROJECT, read_json
 
 PACKAGE_FORMAT = 'exe'
+MAKENSIS_PATH = PROJECT / 'artifacts' / 'installer-validation' / 'nsis-3.12' / 'makensis.exe'
 PACKAGE_FORMATS = {
     'exe': ('.exe', '--onefile'),
     'zip': ('.zip', '--onedir'),
@@ -75,10 +76,9 @@ def build_package(checkpoint, mapping, destination, package_format=PACKAGE_FORMA
 def build_in_stage(checkpoint, mapping, package_format, pyinstaller_mode, stage, run_command):
     gold = package_format == 'gold-installer'
     if gold or package_format == 'installer':
-        compiler = os.getenv('COPPER_MAKENSIS_PATH') or shutil.which('makensis.exe')
-        if not compiler or not Path(compiler).is_file():
-            raise RuntimeError('请将 COPPER_MAKENSIS_PATH 设置为训练服务器上的 makensis.exe 路径')
-        compiler = Path(compiler).resolve()
+        compiler = MAKENSIS_PATH
+        if not compiler.is_file():
+            raise RuntimeError(f'找不到 NSIS 编译器：{compiler}')
 
     onnx = stage / 'copper_classifier.onnx'
     run_command('api.export_onnx', [
