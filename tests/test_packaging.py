@@ -173,6 +173,8 @@ class PackagingTests(unittest.TestCase):
                     (stage / 'payload.zip').write_bytes(b'ZIP')
                 elif label == 'NSIS':
                     self.assertIn('/DGOLD_PAYLOAD', command)
+                    self.assertEqual((stage / 'install.ps1').read_bytes(),
+                                     Path(packaging.__file__).with_name('gold_install.ps1').read_bytes())
                     (stage / 'setup' / 'CopperFoilClassifier-setup.exe').write_bytes(b'MZ-ZIP')
 
             with patch.dict(packaging.os.environ, COPPER_MAKENSIS_PATH=str(compiler)):

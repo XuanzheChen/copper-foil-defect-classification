@@ -104,6 +104,7 @@ def build_in_stage(checkpoint, mapping, package_format, pyinstaller_mode, stage,
         script = stage / 'installer.nsi'
         shutil.copyfile(Path(__file__).with_name('installer.nsi'), script)
         if gold:
+            shutil.copyfile(Path(__file__).with_name('gold_install.ps1'), stage / 'install.ps1')
             run_command('payload.zip', ['tar.exe', '-a', '-c', '-f', stage / 'payload.zip',
                                         '-C', distribution.parent, distribution.name])
             run_command('NSIS', [compiler, '/V3', '/DGOLD_PAYLOAD', script])
