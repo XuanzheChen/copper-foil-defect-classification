@@ -77,7 +77,10 @@ try {
     $progress.Show()
     $progress.Refresh()
 
-    Expand-Archive -LiteralPath $payload -DestinationPath $installRoot -Force
+    & "$env:SystemRoot\System32\tar.exe" -xf $payload -C $installRoot
+    if ($LASTEXITCODE -ne 0) {
+        throw "Extracting the application files failed (exit code $LASTEXITCODE)."
+    }
     $executable = Join-Path $appDirectory "CopperFoilClassifier.exe"
     if (-not (Test-Path -LiteralPath $executable)) {
         throw "Installation completed without the main executable."
@@ -98,10 +101,6 @@ try {
     }
 
     $progress.Close()
-    $launch = Show-Message -Text "Installation completed:`n$appDirectory`n`nLaunch Copper Foil Classifier now?" -Buttons YesNo -Icon Information
-    if ($launch -eq [System.Windows.Forms.DialogResult]::Yes) {
-        Start-Process -FilePath $executable -WorkingDirectory $appDirectory
-    }
 } catch {
     if ($progress -and -not $progress.IsDisposed) {
         $progress.Close()
