@@ -143,6 +143,7 @@ WEB_PAGE = """<!doctype html>
     </section>
   </main>
   <script>
+    const classes = __CLASS_MAP__;
     const fileInput = document.getElementById('file');
     const preview = document.getElementById('preview');
     const classify = document.getElementById('classify');
@@ -165,10 +166,12 @@ WEB_PAGE = """<!doctype html>
         const response = await fetch('/classify', { method: 'POST', headers: {'Content-Type': selectedFile.type || 'application/octet-stream'}, body: selectedFile });
         const data = await response.json();
         if (!response.ok) throw new Error(data.error || '分类失败');
-        document.getElementById('decisionName').textContent = data.decision_name;
-        document.getElementById('decisionId').textContent = data.decision;
-        document.getElementById('recommendedName').textContent = data.recommended_name;
-        document.getElementById('recommendedId').textContent = data.recommended_label;
+        const decision = classes[data.decision];
+        const recommended = classes[data.recommended_label];
+        document.getElementById('decisionName').textContent = decision.class_name;
+        document.getElementById('decisionId').textContent = decision.source_id;
+        document.getElementById('recommendedName').textContent = recommended.class_name;
+        document.getElementById('recommendedId').textContent = recommended.source_id;
         document.getElementById('confidence').textContent = Number(data.confidence).toFixed(4);
         result.style.display = 'block'; message.textContent = '分类完成';
       } catch (error) { message.textContent = error.message || '分类失败'; }
@@ -183,9 +186,16 @@ WEB_PAGE = """<!doctype html>
 class Classifier:
     def __init__(self, checkpoint, labels_path, device):
         phase_started_at = time.perf_counter()
-        self.classes = json.loads(Path(labels_path).read_text(encoding="utf-8"))
-        if [row['train_index'] for row in self.classes] != list(range(len(self.classes))):
+        classes = json.loads(Path(labels_path).read_text(encoding="utf-8"))
+        if [row['train_index'] for row in classes] != list(range(len(classes))):
             raise ValueError('Invalid class mapping order')
+        self.class_ids = [int(row['source_id']) for row in classes]
+        classes_by_id = dict(zip(self.class_ids, classes))
+        if len(classes_by_id) != len(classes):
+            raise ValueError('Class IDs must be unique as integers')
+        # Escape '<' so a label containing </script> remains plain text inside the page.
+        page_mapping = json.dumps(classes_by_id, ensure_ascii=True).replace('<', r'\u003c')
+        self.web_page = WEB_PAGE.replace('__CLASS_MAP__', page_mapping).encode('utf-8')
         logging.info(
             "startup phase=load_labels elapsed_seconds=%.3f",
             time.perf_counter() - phase_started_at,
@@ -207,8 +217,8 @@ class Classifier:
             self.open_session(checkpoint, device)
         model_output = self.session.get_outputs()[0]
         output_classes = model_output.shape[-1] if model_output.shape else None
-        if isinstance(output_classes, int) and output_classes != len(self.classes):
-            raise ValueError(f"model outputs {output_classes} classes, but {len(self.classes)} are defined")
+        if isinstance(output_classes, int) and output_classes != len(self.class_ids):
+            raise ValueError(f"model outputs {output_classes} classes, but {len(self.class_ids)} are defined")
         self.mean = np.asarray([0.485, 0.456, 0.406], dtype=np.float32).reshape(3, 1, 1)
         self.std = np.asarray([0.229, 0.224, 0.225], dtype=np.float32).reshape(3, 1, 1)
         self.lock = threading.Lock()
@@ -292,13 +302,9 @@ class Classifier:
 
         # 按 probabilities 的值从大到小，返回下标排序后的列表
         ranked = sorted(range(len(probabilities)), key=probabilities.__getitem__, reverse=True)
-        decision = self.classes[ranked[0]]
-        recommended = self.classes[ranked[1]]
         return {
-            "decision": decision["source_id"],
-            "decision_name": decision["class_name"],
-            "recommended_label": recommended["source_id"],
-            "recommended_name": recommended["class_name"],
+            "decision": self.class_ids[ranked[0]],
+            "recommended_label": self.class_ids[ranked[1]],
             "confidence": float(probabilities[ranked[1]]),
         }
 
@@ -346,7 +352,7 @@ class RequestHandler(BaseHTTPRequestHandler):
 
     def do_GET(self):
         if self.path == "/":
-            data = WEB_PAGE.encode("utf-8")
+            data = self.classifier.web_page
             self.send_response(200)
             self.send_header("Content-Type", "text/html; charset=utf-8")
             self.send_header("Content-Length", str(len(data)))

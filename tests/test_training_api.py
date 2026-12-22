@@ -183,9 +183,13 @@ class TrainingHTTPTest(unittest.TestCase):
                         time.sleep(.2)
                 with urlopen(Request(base + '/classify', data=sample.read_bytes(), headers={'Content-Type':'image/png'})) as response:
                     prediction = json.load(response)
-                    self.assertEqual(prediction['decision'], ids[prediction['decision_name']])
-                    self.assertEqual(prediction['recommended_label'], ids[prediction['recommended_name']])
-                    self.assertNotEqual(prediction['decision'], prediction['recommended_label'])
+                    self.assertEqual(set(prediction), {'decision', 'recommended_label', 'confidence'})
+                    self.assertIs(type(prediction['decision']), int)
+                    self.assertIs(type(prediction['recommended_label']), int)
+                    self.assertEqual({prediction['decision'], prediction['recommended_label']},
+                                     {int(value) for value in ids.values()})
+                    self.assertIs(type(prediction['confidence']), float)
+                    self.assertLessEqual(prediction['confidence'], 0.5)
             finally:
                 if process.poll() is None:
                     subprocess.run(['powershell', '-NoProfile', '-Command',
