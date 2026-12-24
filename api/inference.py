@@ -42,17 +42,21 @@ def load_classifier(checkpoint_path, class_count):
     return model.eval()
 
 
-def predict_directory(source, checkpoint, classes):
+def directory_images(source):
     try:
         paths = sorted(p for p in source.iterdir() if p.suffix.lower() in IMAGE_EXTENSIONS and p.is_file())
     except OSError as exc:
         raise Problem(422, '无法读取测试集目录', dataset_path=str(source)) from exc
     if not paths:
         raise Problem(422, '测试集目录下没有支持的图片')
-    return predict_images(paths, checkpoint, classes)
+    return paths
 
 
-def predict_images(paths, checkpoint, classes):
+def predict_directory(source, checkpoint, classes):
+    return predict_images(directory_images(source), checkpoint, classes)
+
+
+def predict_images(paths, checkpoint, classes, *, on_batch=None):
     import torch
     from datasets import ImageSizeMismatch, build_transform, load_grayscale_image
     from PIL import Image
@@ -62,36 +66,42 @@ def predict_images(paths, checkpoint, classes):
     transform = build_transform(False, SimpleNamespace(input_size=IMAGE_SIZE[0]))
     samples_by_class = [[] for _ in classes]
     batch_size = 32
+    skipped = 0
+    if on_batch:
+        on_batch(0, 0)
     with torch.inference_mode():
         for start in range(0, len(paths), batch_size):
             accepted_paths = []
             tensors = []
-            for path in paths[start:start + batch_size]:
+            batch = paths[start:start + batch_size]
+            for path in batch:
                 try:
                     tensors.append(transform(load_grayscale_image(path)))
                 except ImageSizeMismatch:
+                    skipped += 1
                     continue
                 except (OSError, ValueError, Image.DecompressionBombError) as exc:
                     raise Problem(422, '图片无法读取', image_name=path.name) from exc
                 accepted_paths.append(path)
-            if not tensors:
-                continue
-            logits = model(torch.stack(tensors).to(device))
-            if not torch.isfinite(logits).all():
-                raise Problem(500, '模型输出包含无效数值')
-            probabilities = logits.softmax(dim=1)
-            top_confidences, top_indices = probabilities.topk(2, dim=1)
-            for path, indices, scores in zip(
-                    accepted_paths, top_indices.tolist(), top_confidences.tolist()):
-                index, second_index = indices
-                confidence, second_confidence = scores
-                samples_by_class[index].append({
-                    'image_name': path.name,
-                    'confidence': confidence,
-                    'second_label': classes[second_index]['source_id'],
-                    'second_name': classes[second_index]['class_name'],
-                    'second_confidence': second_confidence,
-                })
+            if tensors:
+                logits = model(torch.stack(tensors).to(device))
+                if not torch.isfinite(logits).all():
+                    raise Problem(500, '模型输出包含无效数值')
+                probabilities = logits.softmax(dim=1)
+                top_confidences, top_indices = probabilities.topk(2, dim=1)
+                for path, indices, scores in zip(
+                        accepted_paths, top_indices.tolist(), top_confidences.tolist()):
+                    index, second_index = indices
+                    confidence, second_confidence = scores
+                    samples_by_class[index].append({
+                        'image_name': path.name,
+                        'confidence': confidence,
+                        'second_label': classes[second_index]['source_id'],
+                        'second_name': classes[second_index]['class_name'],
+                        'second_confidence': second_confidence,
+                    })
+            if on_batch:
+                on_batch(start + len(batch), skipped)
     return {
         category['source_id']: {'class_name': category['class_name'], 'samples': samples}
         for category, samples in zip(classes, samples_by_class) if samples

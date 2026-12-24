@@ -142,7 +142,39 @@ class TrainingHTTPTest(unittest.TestCase):
                                        dict(payload, image_names=['notes.txt']))
             self.assertEqual((code, error['error_code']), (422, 32))
             (source / 'notes.txt').unlink()
+            async_route = '/api/testing-jobs?async=true'
+            def wait_for_test(url):
+                deadline = time.monotonic() + 15
+                while time.monotonic() < deadline:
+                    status, progress = self.request(url)
+                    self.assertEqual(status, 200)
+                    if progress['status'] in ('succeeded', 'failed'):
+                        return progress
+                    time.sleep(.02)
+                self.fail('Timed out waiting for batch test')
+
+            self.assertEqual(self.request('/api/testing-jobs/' + '0' * 32 + '/progress')[0], 404)
+            self.assertEqual(self.request(async_route, dict(payload, model_id='missing'))[0], 404)
+            Image.new('L', (199, 200)).save(source / 'wrong-size.png')
+            code, accepted = self.request(async_route, payload)
+            self.assertEqual(code, 202)
+            self.assertEqual(accepted['progress_url'], f"/api/testing-jobs/{accepted['job_id']}/progress")
+            progress = wait_for_test(accepted['progress_url'])
+            self.assertEqual((progress['job_id'], progress['status'], progress['stage']),
+                             (accepted['job_id'], 'succeeded', 'completed'))
+            self.assertEqual((progress['processed_images'], progress['total_images'], progress['skipped_images'],
+                              progress['percent'], progress['error']), (4, 4, 1, 100, None))
+            self.assertNotEqual(Path(progress['result_path']), destination)
+            self.assertEqual(training.read_json(Path(progress['result_path'])), results)
+            (source / 'wrong-size.png').unlink()
             (source / 'bad.png').write_bytes(b'bad image')
+            code, failed = self.request(async_route, payload)
+            self.assertEqual(code, 202)
+            failure = wait_for_test(failed['progress_url'])
+            self.assertEqual((failure['status'], failure['error']['http_status'], failure['result_path']),
+                             ('failed', 422, None))
+            self.assertEqual(failure['error']['details'], {'image_name': 'bad.png'})
+
             code, error = submit()
             self.assertEqual((code, error['details']['image_name']), (422, 'bad.png'))
             self.assertEqual(training.read_json(destination), results)

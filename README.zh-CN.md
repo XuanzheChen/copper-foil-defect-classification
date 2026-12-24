@@ -372,6 +372,32 @@ configs/class_labels_csd.txt
 {"result_path": "D:\\mulu\\ai-testing\\test-001+301AV1.3.json"}
 ```
 
+#### 异步整集测试与进度查询
+
+发送 `POST http://127.0.0.1:8000/api/testing-jobs?async=true`，请求头为 `Content-Type: application/json`。请求体与上面的同步整集测试相同，`dataset_path`、`model_id` 均为必填字符串。省略 `async` 或传 `false` 会同步返回 HTTP 200 和 `result_path`。路径或参数无效返回 422，模型不存在返回 404，模型训练未成功返回 409。
+
+异步受理返回 HTTP 202，响应头 `Location` 与响应体中的 `progress_url` 相同。每次提交产生独立的 `job_id`。
+
+```json
+{"job_id":"c80d1c677bbe4dd78ec834d8cc47f5e9","progress_url":"/api/testing-jobs/c80d1c677bbe4dd78ec834d8cc47f5e9/progress"}
+```
+
+每秒发送一次 `GET http://127.0.0.1:8000/api/testing-jobs/{job_id}/progress`，将 `{job_id}` 替换为受理时取得的 ID。无需请求体或查询参数。任务存在时返回 HTTP 200，包括执行失败的任务。未知 ID 返回 404，ID 格式无效返回 422。
+
+| 响应字段 | 类型 | 含义 |
+|---|---|---|
+| `job_id` | string | 提交时返回的任务 ID |
+| `status` | string | `queued` 排队、`running` 执行、`succeeded` 成功、`failed` 失败 |
+| `stage` | string | `queued`、`scanning`、`loading_model`、`inference`、`writing_results`、`completed`、`failed` |
+| `total_images` | integer 或 null | 根目录中支持的图片文件数，扫描完成前为 null |
+| `processed_images` | integer | 已处理张数，含尺寸不符而跳过的图片，每批更新 |
+| `skipped_images` | integer | 已处理图片中尺寸不符的张数 |
+| `percent` | number 或 null | `processed_images / total_images × 100`，最多两位小数，扫描完成前为 null |
+| `result_path` | string 或 null | 成功后为服务器上的绝对路径 `D:\mulu\ai-testing\jobs\{job_id}.json` |
+| `error` | object 或 null | 失败时提供 `http_status`（整数）、`message`（字符串）、`details`（对象），其他时候为 null |
+
+调用方应将 `job_id` 保存至轮询结束，期间保留原图片目录。即使 `percent` 已达 100，仍须等到 `status` 为 `succeeded` 再读取结果文件。收到 `failed` 时停止轮询并显示 `error.message`。服务重启后仍可查询任务，因中断而未完成的任务会标记为失败。
+
 `/api/testing-jobs/results` 的响应体和结果文件使用同一格式，以训练样本集规定的实际类别 ID 为键。后端通过 `model_id` 找到训练样本集，再从 `labels/class_mapping.json` 读取预测索引对应的 `source_id`，保留 `"007"` 等 ID 的前导零。每个出现的类别包含类别名 `class_name` 和样本列表 `samples`。每个样本包含原图名 `image_name`、Top-1 置信度 `confidence`、Top-2 真实类别 ID `second_label`、Top-2 类别名 `second_name` 和 Top-2 置信度 `second_confidence`。
 
 选图接口请求体增加 `image_names` 字符串数组。接口先确认所有文件名都是测试集目录下存在的直接子图片，确认通过后只推理这些图片。若有文件缺失，返回 HTTP 422、`error_code: 31`，并在 `details.missing_images` 中列出缺失名称；非法或重复文件名返回 `error_code: 30`，不支持的图片扩展名返回 `error_code: 32`。

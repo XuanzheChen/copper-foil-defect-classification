@@ -10,9 +10,9 @@ from contextlib import asynccontextmanager
 from pathlib import Path, PureWindowsPath
 from typing import Literal
 from urllib.parse import urlencode
-from uuid import uuid4
+from uuid import UUID, uuid4
 
-from fastapi import APIRouter, FastAPI, Request, Response
+from fastapi import APIRouter, FastAPI, Query, Request, Response
 from fastapi.exceptions import RequestValidationError
 from fastapi.exception_handlers import request_validation_exception_handler
 from fastapi.middleware.cors import CORSMiddleware
@@ -25,6 +25,7 @@ from starlette.exceptions import HTTPException
 from .packaging import build_package, package_destination
 from . import inference, training
 from .training import Problem, read_json, write_json
+from .testing_jobs import TestingJobs, TestingProgress, TestingSubmission
 
 ARTIFACTS = training.PROJECT / 'artifacts'
 MODELS = Path(r'D:\mulu\ai-training\models')
@@ -212,7 +213,9 @@ async def lifespan(app):
                 write_json(path, job)
             app.state.jobs[job['job_id']] = path
             app.state.versions[job['model_version'].casefold()] = path
-        yield
+        with ThreadPoolExecutor(max_workers=1) as testing_pool:
+            app.state.testing_jobs = TestingJobs(ARTIFACTS / '.testing-jobs', testing_pool)
+            yield
 
 
 app = FastAPI(title='铜箔缺陷训练与批量测试接口', lifespan=lifespan)
@@ -373,8 +376,20 @@ def selected_test_results(body: SelectedTestingRequest):
     return inference.predict_images(paths, checkpoint, classes)
 
 
-@app.post('/api/testing-jobs', response_model=TestingResult, summary='批量测试无标签图片')
-def batch_test(body: TestingRequest):
+@app.get('/api/testing-jobs/{job_id}/progress', response_model=TestingProgress, summary='查询整集测试进度')
+def testing_progress(job_id: UUID, response: Response):
+    response.headers['Cache-Control'] = 'no-store'
+    return app.state.testing_jobs.get(job_id)
+
+
+@app.post('/api/testing-jobs', response_model=TestingResult, summary='批量测试无标签图片',
+          responses={202: {'model': TestingSubmission, 'description': '已受理异步测试'}})
+def batch_test(body: TestingRequest, asynchronous: bool = Query(False, alias='async')):
+    if asynchronous:
+        source = test_directory(body)
+        checkpoint, classes = resolve_test_model(body.model_id)
+        accepted = app.state.testing_jobs.submit(source, checkpoint, classes, TEST_RESULTS)
+        return JSONResponse(accepted.model_dump(), status_code=202, headers={'Location': accepted.progress_url})
     source, predictions = predict_test_directory(body)
     destination = TEST_RESULTS / f'{source.name or "root"}+{body.model_id}.json'
     try:
